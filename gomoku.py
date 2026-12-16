@@ -1,9 +1,7 @@
-import argparse
 import base64
 import json
 import string
-import sys
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -11,6 +9,7 @@ EMPTY = chr(183)
 STONE_X = "X"
 STONE_O = "O"
 STONES = (STONE_X, STONE_O)
+LETTERS = string.ascii_uppercase
 MIN_SIZE = 3
 MAX_SIZE = 25
 DEFAULT_SIZE = 15
@@ -20,7 +19,7 @@ DEFAULT_WIN = 5
 SAVE_DIR = Path(".")
 AUTOSAVE_PATH = SAVE_DIR / "_autosave.json"
 DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
-HELP = """Доступные команды:
+HELP = f"""Доступные команды:
 q        - завершить игру
 sq       - сохранить игру в авто-сохранение и выйти
 ?        - показать эту справку
@@ -28,7 +27,7 @@ sq       - сохранить игру в авто-сохранение и вы�
 -        - отменить последний ход
 -N       - отменить N последних ходов
 b2       - поставить очередной камень в ячейку B2
-c3 x     - поставить камень X в ячейку C3
+c3 {STONE_X.lower()}     - поставить камень {STONE_X} в ячейку C3
 s имя    - сохранить игру
 l имя    - загрузить игру
 l        - показать список сохранений"""
@@ -40,7 +39,7 @@ class Move(NamedTuple):
     stone: str
 
 
-@lru_cache(maxsize=None)
+@cache
 def find_win_start(win_len, line):
     for start in range(len(line) - win_len + 1):
         window = line[start:start + win_len]
@@ -56,14 +55,14 @@ def save_path(name):
 def size_arg(text):
     value = int(text)
     if value not in range(MIN_SIZE, MAX_SIZE + 1, 2):
-        raise argparse.ArgumentTypeError(f"нечётное число от {MIN_SIZE} до {MAX_SIZE}")
+        raise ValueError
     return value
 
 
 def win_arg(text):
     value = int(text)
     if value not in range(MIN_WIN, MAX_WIN + 1):
-        raise argparse.ArgumentTypeError(f"число от {MIN_WIN} до {MAX_WIN}")
+        raise ValueError
     return value
 
 
@@ -71,7 +70,6 @@ class Desk:
     def __init__(self, size=DEFAULT_SIZE, win_len=DEFAULT_WIN, history=None):
         self.size = size
         self.win_len = win_len
-        self.letters = string.ascii_uppercase[:size]
         self.messages = []
         self.start(history)
 
@@ -87,32 +85,46 @@ class Desk:
         return Desk(data["size"], data["win_len"], [Move(*move) for move in data["history"]])
 
     @staticmethod
+    def restore():
+        if not AUTOSAVE_PATH.exists():
+            return None
+        try:
+            return Desk.load(AUTOSAVE_PATH)
+        except Exception as err:
+            print(f"Ошибка: {err}")
+            return None
+
+    @staticmethod
     def list_saves():
-        names = []
+        lines = []
         for path in SAVE_DIR.glob("*.json"):
             try:
-                names.append(base64.b32decode(path.stem).decode("utf-8"))
-            except ValueError:
+                name = base64.b32decode(path.stem).decode("utf-8")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                lines.append(
+                    f"  {name}: поле {data['size']}x{data['size']}, победа {data['win_len']}, ходов {len(data['history'])}"
+                )
+            except Exception:
                 continue
-        return sorted(names)
+        return sorted(lines)
 
     def to_coords(self, text):
         text = text.strip().upper()
-        if len(text) < 2 or text[0] not in self.letters or not text[1:].isdigit():
+        if len(text) < 2 or text[0] not in LETTERS[:self.size] or not text[1:].isdigit():
             raise ValueError("Некорректные координаты")
         row = self.size - int(text[1:])
         if not 0 <= row < self.size:
             raise ValueError("Координаты вне поля")
-        return row, self.letters.index(text[0])
+        return row, LETTERS.index(text[0])
 
     def from_coords(self, row, col):
-        return f"{self.letters[col]}{self.size - row}"
+        return f"{LETTERS[col]}{self.size - row}"
 
     def show(self):
-        header = "    " + " ".join(self.letters)
+        header = "    " + " ".join(LETTERS[:self.size])
         rows = [f"{self.size - r:>2}  {' '.join(cells)}  {self.size - r}" for r, cells in enumerate(self.board)]
         footer = f"  Поле {self.size}x{self.size}, победа {self.win_len}, ходов {len(self.history)}"
-        print("\n".join([header, *rows, header, footer, *self.messages]))
+        print(header, *rows, header, footer, *self.messages, sep="\n")
         self.messages.clear()
 
     def start(self, history=None):
@@ -132,7 +144,7 @@ class Desk:
         del self.history[keep:]
 
     def is_full(self):
-        return not any(EMPTY in row for row in self.board)
+        return len(self.history) == self.size ** 2
 
     def move(self, coord, stone=None):
         if self.is_full():
@@ -182,7 +194,8 @@ def execute(desk, parts):
         case ["s", name]:
             desk.save(save_path(name))
         case ["l"]:
-            print("Сохранения:", ", ".join(Desk.list_saves()) or "нет")
+            saves = Desk.list_saves()
+            print("\n".join(["Сохранения:", *saves]) if saves else "Сохранений нет")
         case ["l", name]:
             desk = Desk.load(save_path(name))
         case [coord, *stone] if len(stone) < 2:
@@ -193,22 +206,18 @@ def execute(desk, parts):
 
 
 def main(size=DEFAULT_SIZE, win_len=DEFAULT_WIN, use_autosave=False):
-    desk = Desk(size, win_len)
-    if use_autosave and AUTOSAVE_PATH.exists():
-        try:
-            desk = Desk.load(AUTOSAVE_PATH)
-        except Exception as err:
-            print(f"Ошибка: {err}")
+    desk = (Desk.restore() if use_autosave else None) or Desk(size, win_len)
     AUTOSAVE_PATH.unlink(missing_ok=True)
     while True:
         try:
             desk.show()
             last = desk.history[-1]
             parts = input(f"[{desk.from_coords(last.row, last.col)} {last.stone}] > ").split()
-            if parts:
-                desk = execute(desk, [parts[0].lower(), *parts[1:]])
-                if desk is None:
-                    break
+            if not parts:
+                continue
+            desk = execute(desk, [parts[0].lower(), *parts[1:]])
+            if desk is None:
+                break
         except EOFError:
             break
         except Exception as err:
@@ -216,9 +225,14 @@ def main(size=DEFAULT_SIZE, win_len=DEFAULT_WIN, use_autosave=False):
 
 
 if __name__ == "__main__":
+    import argparse
+    import sys
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("-s", type=size_arg, default=DEFAULT_SIZE)
-    parser.add_argument("-w", type=win_arg, default=DEFAULT_WIN)
+    parser.add_argument("-s", type=size_arg, default=DEFAULT_SIZE,
+                        help=f"размер поля: нечётное от {MIN_SIZE} до {MAX_SIZE}, по умолчанию {DEFAULT_SIZE}")
+    parser.add_argument("-w", type=win_arg, default=DEFAULT_WIN,
+                        help=f"длина победной цепочки: от {MIN_WIN} до {MAX_WIN}, по умолчанию {DEFAULT_WIN}")
     args = parser.parse_args()
     if args.w > args.s:
         parser.error("длина цепочки не может превышать размер поля")
